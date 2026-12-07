@@ -41,7 +41,7 @@ ssh admin@server.example.com 'sudo -n bash ./setup-proxy-user.sh' < ~/.ssh/id_ed
 
 1. Загрузите выбранный `.tar` на диск роутера через **WinBox → Files**. Ниже пример для ARM64, диска `disk1` и заранее настроенного интерфейса `veth1` с доступом к SSH-серверу. В RouterOS должен быть установлен пакет `container` и включён режим контейнеров.
 2. Загрузите закрытый ключ в `disk1/socks-secrets/ssh_key` с правами `0600`. Создайте каталог `disk1/socks-state` на постоянном диске для автоматически сохранённых ключей серверов.
-3. В терминале RouterOS укажите адрес SSH-сервера и импортируйте образ. По умолчанию логин — `socks-proxy`, порт — `22`. Для других значений добавьте `SSH_USER` и `SSH_PORT` в список `SOCKS_ENV`. Если ключ называется иначе, укажите его путь **внутри контейнера** в `SSH_KEY_PATH`, например `/run/secrets/id_ed25519`.
+3. В терминале RouterOS укажите адрес SSH-сервера и импортируйте образ. По умолчанию логин — `proxy-user`, порт — `22`. Для других значений добавьте `SSH_USER` и `SSH_PORT` в список `SOCKS_ENV`. Если ключ называется иначе, укажите его путь **внутри контейнера** в `SSH_KEY_PATH`, например `/run/secrets/id_ed25519`.
 
 ```routeros
 /container/mounts/add list=SOCKS_KEYS src=disk1/socks-secrets dst=/run/secrets
@@ -51,6 +51,37 @@ ssh admin@server.example.com 'sudo -n bash ./setup-proxy-user.sh' < ~/.ssh/id_ed
 ```
 
 Когда импорт завершится и `/container/print` покажет `stopped`, выполните `/container/start [find where name="socks-proxy"]`. В приложении укажите IP-адрес `veth1` и порт `1080`. Ограничьте доступ к этому порту доверенными клиентами в правилах firewall роутера, поскольку SOCKS5 принимает подключения без пароля. [Настройка сети и импорт образов в RouterOS](https://help.mikrotik.com/docs/spaces/ROS/pages/84901929/Container)
+
+### Home setup
+
+Пример конкретной домашней установки: образ лежит на `usb1`, контейнер `socks-proxy-1` подключён к интерфейсу `veth2` и использует отдельные списки монтирований и переменных (`SOCKS_PROXY_KEYS`, `SOCKS_PROXY_STATE_1`, `ENV_SOCKS_PROXY_1`).
+
+Создать veth-интерфейс для контейнера и добавить его в мост (адрес шлюза — IP моста роутера, обычно `192.168.88.1`):
+
+```routeros
+/interface/veth/add name=veth2 address=192.168.88.202/24 gateway=192.168.88.1
+/interface/bridge/port/add bridge=bridge interface=veth2
+```
+
+Переместить загруженный образ в нужный каталог на диске:
+
+```routeros
+/file set socks-proxy.tar name=usb1/images/socks-proxy.tar
+```
+
+Создать контейнер:
+
+```routeros
+/container/add \
+ name=socks-proxy-1 \
+ file=usb1/images/socks-proxy.tar \
+ interface=veth2 \
+ root-dir=usb1/socks-proxy-root-1 \
+ mounts=SOCKS_PROXY_KEYS,SOCKS_PROXY_STATE_1 \
+ envlist=ENV_SOCKS_PROXY_1 \
+ start-on-boot=yes \
+ logging=yes
+```
 
 ## Запуск
 

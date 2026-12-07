@@ -195,16 +195,43 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
+// securedKeyPath copies the private key to a 0600 temp file so OpenSSH accepts
+// it regardless of the source permissions. Mounts often expose the key as
+// world-readable (RouterOS disk 0644, Docker secrets 0444), which OpenSSH
+// rejects with "Permissions ... are too open".
+func securedKeyPath(src string) (string, error) {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return "", fmt.Errorf("read SSH key %q: %w", src, err)
+	}
+	f, err := os.CreateTemp("", "ssh-key-")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		return "", err
+	}
+	return f.Name(), nil
+}
+
 func sshArgs(destination []string) ([]string, error) {
 	if len(destination) == 0 {
 		host := os.Getenv("SSH_HOST")
 		if host == "" {
 			return nil, errors.New("set SSH_HOST or pass an SSH destination")
 		}
-		destination = []string{"-p", envOr("SSH_PORT", "22"), "-l", envOr("SSH_USER", "socks-proxy"), "--", host}
+		destination = []string{"-p", envOr("SSH_PORT", "22"), "-l", envOr("SSH_USER", "proxy-user"), "--", host}
+	}
+	keyPath, err := securedKeyPath(envOr("SSH_KEY_PATH", "/run/secrets/ssh_key"))
+	if err != nil {
+		return nil, err
 	}
 	args := []string{
-		"-NT", "-D", backend, "-i", envOr("SSH_KEY_PATH", "/run/secrets/ssh_key"),
+		"-NT", "-D", backend, "-i", keyPath,
 		"-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
 		"-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10",
 		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",

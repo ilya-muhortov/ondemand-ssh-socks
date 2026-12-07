@@ -1,13 +1,56 @@
 version: '3'
 
+vars:
+  IMAGE: socks-proxy-socks:latest
+  # Имена контейнера и тома состояния (known_hosts) для запуска через docker.
+  CONTAINER: ondemand-socks
+  STATE_VOLUME: ondemand-socks-state
+
 tasks:
   build:
-    desc: Собрать локальный образ SOCKS5 для Docker Compose
+    desc: Собрать локальный образ SOCKS5 (тег {{.IMAGE}})
     cmds:
-      - docker build --tag socks-proxy-socks:latest .
+      - docker build --tag {{.IMAGE}} .
+
+  run:
+    desc: >-
+      Запустить локально собранный образ ({{.IMAGE}}) как SOCKS5 на 127.0.0.1:1080.
+      Пример: task run HOST=38.180.18.94 PORT=22 KEY=~/.ssh/id_ed25519 SSHUSER=socks-proxy
+    requires:
+      vars:
+        - HOST
+    vars:
+      PORT: '{{.PORT | default "22"}}'
+      # НЕ использовать имя USER: Task подхватывает одноимённую переменную окружения ($USER).
+      SSHUSER: '{{.SSHUSER | default "proxy-user"}}'
+      KEY: '{{.KEY | default "~/.ssh/id_ed25519"}}'
+      LPORT: '{{.LPORT | default "1080"}}'
+    cmds:
+      # Ключ монтируется в /run/secrets/ssh_key (путь по умолчанию в коде), только для чтения.
+      # Том {{.STATE_VOLUME}} хранит known_hosts между перезапусками.
+      - |
+        docker run --rm --init \
+          --name {{.CONTAINER}} \
+          -p 127.0.0.1:{{.LPORT}}:1080 \
+          -v "$(eval echo {{.KEY}})":/run/secrets/ssh_key:ro \
+          -v {{.STATE_VOLUME}}:/var/lib/socks-proxy \
+          -e SSH_HOST='{{.HOST}}' \
+          -e SSH_PORT='{{.PORT}}' \
+          -e SSH_USER='{{.SSHUSER}}' \
+          {{.IMAGE}}
+
+  stop:
+    desc: Остановить запущенный контейнер
+    cmds:
+      - docker stop {{.CONTAINER}}
+
+  check:
+    desc: Проверить, что прокси отвечает (SOCKS5 на 127.0.0.1:1080)
+    cmds:
+      - curl --proxy socks5h://127.0.0.1:1080 -sS -o /dev/null -w 'HTTP %{http_code}\n' https://example.org/
 
   mikrotik:
-    desc: Собрать tar-архив для RouterOS (ARCH=arm64, arm/v7 или amd64)
+    desc: Собрать docker-archive tar для RouterOS (ARCH=arm64, arm/v7 или amd64)
     vars:
       ARCH: '{{.ARCH | default "arm64"}}'
       ARCH_TAG: '{{.ARCH | replace "/" "-"}}'
@@ -17,7 +60,13 @@ tasks:
           enum: [arm64, arm/v7, amd64]
     cmds:
       - mkdir -p dist
+      # buildx отдаёт OCI-архив; RouterOS импортирует docker-archive v2.
       - >-
         docker buildx build --platform linux/{{.ARCH}} --provenance=false
         --tag socks-proxy:{{.ARCH_TAG}}
-        --output type=docker,dest=dist/socks-proxy-{{.ARCH_TAG}}.tar .
+        --output type=oci,dest=dist/socks-proxy-{{.ARCH_TAG}}-oci.tar .
+      # Конвертируем OCI → docker-archive для загрузки на роутер.
+      - >-
+        skopeo copy
+        oci-archive:dist/socks-proxy-{{.ARCH_TAG}}-oci.tar
+        docker-archive:dist/socks-proxy-{{.ARCH_TAG}}.tar:socks-proxy:{{.ARCH_TAG}}
