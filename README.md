@@ -12,6 +12,19 @@
 sudo bash setup-proxy-user.sh < client.pub
 ```
 
+Скачать скрипт прямо с GitHub и запустить (скрипт читает ключ из stdin, поэтому `curl … | bash` не подойдёт — сначала сохраните его в файл):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ilya-muhortov/ondemand-ssh-socks/refs/heads/main/scripts/setup-proxy-user.sh -o setup-proxy-user.sh
+sudo bash setup-proxy-user.sh < client.pub
+```
+
+Либо одной командой через process substitution — stdin остаётся свободным для ключа:
+
+```bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/ilya-muhortov/ondemand-ssh-socks/refs/heads/main/scripts/setup-proxy-user.sh) < client.pub
+```
+
 Для запуска с компьютера, где лежит публичный ключ, можно скопировать скрипт и передать ключ через SSH. Пример для административной учётной записи, которой разрешён `sudo -n`:
 
 ```bash
@@ -41,13 +54,13 @@ ssh admin@server.example.com 'sudo -n bash ./setup-proxy-user.sh' < ~/.ssh/id_ed
 
 1. Загрузите выбранный `.tar` на диск роутера через **WinBox → Files**. Ниже пример для ARM64, диска `disk1` и заранее настроенного интерфейса `veth1` с доступом к SSH-серверу. В RouterOS должен быть установлен пакет `container` и включён режим контейнеров.
 2. Загрузите закрытый ключ в `disk1/socks-secrets/ssh_key` с правами `0600`. Создайте каталог `disk1/socks-state` на постоянном диске для автоматически сохранённых ключей серверов.
-3. В терминале RouterOS укажите адрес SSH-сервера и импортируйте образ. По умолчанию логин — `proxy-user`, порт — `22`. Для других значений добавьте `SSH_USER` и `SSH_PORT` в список `SOCKS_ENV`. Если ключ называется иначе, укажите его путь **внутри контейнера** в `SSH_KEY_PATH`, например `/run/secrets/id_ed25519`.
+3. В терминале RouterOS укажите адрес SSH-сервера и импортируйте образ. По умолчанию логин — `proxy-user`, порт — `22`. Для других значений добавьте `SSH_USER` и `SSH_PORT` в список `SOCKS_ENV`. Если ключ называется иначе, укажите его путь **внутри контейнера** в `SSH_KEY_PATH`, например `/run/secrets/id_ed25519`. В новых версиях RouterOS entrypoint из образа не подхватывается автоматически — задайте `entrypoint=/usr/local/bin/socks-proxy` явно.
 
 ```routeros
 /container/mounts/add list=SOCKS_KEYS src=disk1/socks-secrets dst=/run/secrets
 /container/mounts/add list=SOCKS_STATE src=disk1/socks-state dst=/var/lib/socks-proxy
 /container/envs/add list=SOCKS_ENV key=SSH_HOST value="server.example.com"
-/container/add name=socks-proxy file=disk1/socks-proxy-arm64.tar interface=veth1 root-dir=disk1/socks-root mountlists=SOCKS_KEYS,SOCKS_STATE envlist=SOCKS_ENV start-on-boot=yes auto-restart-interval=5s logging=yes
+/container/add name=socks-proxy file=disk1/socks-proxy-arm64.tar interface=veth1 root-dir=disk1/socks-root entrypoint=/usr/local/bin/socks-proxy mountlists=SOCKS_KEYS,SOCKS_STATE envlist=SOCKS_ENV start-on-boot=yes auto-restart-interval=5s logging=yes
 ```
 
 Когда импорт завершится и `/container/print` покажет `stopped`, выполните `/container/start [find where name="socks-proxy"]`. В приложении укажите IP-адрес `veth1` и порт `1080`. Ограничьте доступ к этому порту доверенными клиентами в правилах firewall роутера, поскольку SOCKS5 принимает подключения без пароля. [Настройка сети и импорт образов в RouterOS](https://help.mikrotik.com/docs/spaces/ROS/pages/84901929/Container)
@@ -77,7 +90,8 @@ ssh admin@server.example.com 'sudo -n bash ./setup-proxy-user.sh' < ~/.ssh/id_ed
  file=usb1/images/socks-proxy.tar \
  interface=veth2 \
  root-dir=usb1/socks-proxy-root-1 \
- mounts=SOCKS_PROXY_KEYS,SOCKS_PROXY_STATE_1 \
+ entrypoint=/usr/local/bin/socks-proxy \
+ mountlists=SOCKS_PROXY_KEYS \
  envlist=ENV_SOCKS_PROXY_1 \
  start-on-boot=yes \
  logging=yes
