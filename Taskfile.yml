@@ -1,0 +1,23 @@
+version: '3'
+
+tasks:
+  build:
+    desc: Собрать локальный образ SOCKS5 для Docker Compose
+    cmds:
+      - docker build --tag socks-proxy-socks:latest .
+
+  mikrotik:
+    desc: Собрать tar-архив для RouterOS (ARCH=arm64, arm/v7 или amd64)
+    vars:
+      ARCH: '{{.ARCH | default "arm64"}}'
+      ARCH_TAG: '{{.ARCH | replace "/" "-"}}'
+    requires:
+      vars:
+        - name: ARCH
+          enum: [arm64, arm/v7, amd64]
+    cmds:
+      - mkdir -p dist
+      - >-
+        docker buildx build --platform linux/{{.ARCH}} --provenance=false
+        --tag socks-proxy:{{.ARCH_TAG}}
+        --output type=docker,dest=dist/socks-proxy-{{.ARCH_TAG}}.tar .

@@ -1,0 +1,23 @@
+services:
+  socks:
+    build: .
+    restart: unless-stopped
+    environment:
+      IDLE_TIMEOUT: "${IDLE_TIMEOUT:-10m}"
+      SSH_HOST: "${SSH_HOST:?Set SSH_HOST in .env}"
+      SSH_PORT: "${SSH_PORT:-22}"
+      SSH_USER: "${SSH_USER:-socks-proxy}"
+    ports:
+      - "127.0.0.1:${SOCKS_PORT:-1080}:1080"
+    secrets:
+      - ssh_key
+    volumes:
+      # An existing .env may still select a read-only file of pinned host keys.
+      - "${SSH_KNOWN_HOSTS_PATH:-ssh_state}:/var/lib/socks-proxy${SSH_KNOWN_HOSTS_PATH:+/pinned_hosts:ro}"
+
+secrets:
+  ssh_key:
+    file: "${SSH_KEY_PATH:?Set SSH_KEY_PATH in .env}"
+
+volumes:
+  ssh_state:
