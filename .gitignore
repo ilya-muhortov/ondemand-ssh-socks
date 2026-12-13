@@ -7,6 +7,7 @@
 /secrets/
 /socks-secrets/
 ssh_key
+ssh_jump_key
 known_hosts
 known_hosts.old
 id_ed25519

@@ -10,16 +10,25 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
-const backend = "127.0.0.1:1081"
+const (
+	backend   = "127.0.0.1:1081"
+	jumpAlias = "socks-proxy-jump.invalid"
+)
+
+var jumpHostname = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._-]*$`)
 
 type session struct {
-	cmd  *exec.Cmd
-	done chan struct{}
+	cancel context.CancelFunc
+	done   chan struct{}
 
 	// Protected by tunnel.mu.
 	clients  int
@@ -36,16 +45,22 @@ type tunnel struct {
 }
 
 func (t *tunnel) start() (*session, error) {
-	cmd := exec.CommandContext(t.ctx, "ssh", t.args...)
+	ctx, cancel := context.WithCancel(t.ctx)
+	cmd := exec.CommandContext(ctx, "ssh", t.args...)
+	// Give OpenSSH time to terminate and reap its ProxyJump child.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
+		cancel()
 		return nil, err
 	}
 
-	s := &session{cmd: cmd, done: make(chan struct{})}
+	s := &session{cancel: cancel, done: make(chan struct{})}
 	t.current = s
 	log.Print("starting SSH on demand")
 	go func() {
+		defer cancel()
 		err := cmd.Wait()
 		t.mu.Lock()
 		defer t.mu.Unlock()
@@ -105,7 +120,7 @@ func (t *tunnel) release(s *session, connected bool) {
 	if !connected {
 		// All waiting clients are gone and the last one could not reach ssh.
 		s.stopping = true
-		_ = s.cmd.Process.Kill()
+		s.cancel()
 		return
 	}
 	var timer *time.Timer
@@ -115,7 +130,7 @@ func (t *tunnel) release(s *session, connected bool) {
 		if t.current == s && s.clients == 0 && s.idle == timer {
 			log.Printf("closing idle SSH after %s", t.idleFor)
 			s.stopping = true
-			_ = s.cmd.Process.Kill()
+			s.cancel()
 		}
 	})
 	s.idle = timer
@@ -195,48 +210,19 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
-// securedKeyPath copies the private key to a 0600 temp file so OpenSSH accepts
+// copyKey copies the private key to a 0600 temp file so OpenSSH accepts
 // it regardless of the source permissions. Mounts often expose the key as
 // world-readable (RouterOS disk 0644, Docker secrets 0444), which OpenSSH
 // rejects with "Permissions ... are too open".
-func securedKeyPath(src string) (string, error) {
+func copyKey(src, dst string) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
-		return "", fmt.Errorf("read SSH key %q: %w", src, err)
+		return fmt.Errorf("read SSH key %q: %w", src, err)
 	}
-	f, err := os.CreateTemp("", "ssh-key-")
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	if err := f.Chmod(0o600); err != nil {
-		return "", err
-	}
-	if _, err := f.Write(data); err != nil {
-		return "", err
-	}
-	return f.Name(), nil
+	return os.WriteFile(dst, data, 0600)
 }
 
-func sshArgs(destination []string) ([]string, error) {
-	if len(destination) == 0 {
-		host := os.Getenv("SSH_HOST")
-		if host == "" {
-			return nil, errors.New("set SSH_HOST or pass an SSH destination")
-		}
-		destination = []string{"-p", envOr("SSH_PORT", "22"), "-l", envOr("SSH_USER", "proxy-user"), "--", host}
-	}
-	keyPath, err := securedKeyPath(envOr("SSH_KEY_PATH", "/run/secrets/ssh_key"))
-	if err != nil {
-		return nil, err
-	}
-	args := []string{
-		"-NT", "-D", backend, "-i", keyPath,
-		"-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-		"-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10",
-		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-	}
-
+func sshOptions() ([]string, error) {
 	hosts := "/var/lib/socks-proxy/known_hosts"
 	policy := "accept-new"
 	// Respect read-only pins from earlier Compose and RouterOS installations.
@@ -258,12 +244,79 @@ func sshArgs(destination []string) ([]string, error) {
 			return nil, err
 		}
 	}
-	args = append(args, "-o", "UserKnownHostsFile="+hosts, "-o", "StrictHostKeyChecking="+policy)
+	return []string{
+		"IdentitiesOnly=yes", "BatchMode=yes",
+		"ExitOnForwardFailure=yes", "ConnectTimeout=10",
+		"ServerAliveInterval=15", "ServerAliveCountMax=3",
+		"UserKnownHostsFile=" + hosts, "StrictHostKeyChecking=" + policy,
+	}, nil
+}
+
+// OpenSSH passes -F to the jump client, but not -i or -o. Scope its key and
+// options to an alias so the two servers can even share a hostname.
+func writeJumpConfig(dir, host, user, keyPath string, options []string) (string, error) {
+	if net.ParseIP(host) == nil && !jumpHostname.MatchString(host) {
+		return "", errors.New("SSH_JUMP_HOST must be a hostname or IP address")
+	}
+	port, err := strconv.ParseUint(envOr("SSH_JUMP_PORT", "22"), 10, 16)
+	if err != nil || port == 0 {
+		return "", errors.New("SSH_JUMP_PORT must be between 1 and 65535")
+	}
+	if src := os.Getenv("SSH_JUMP_KEY_PATH"); src != "" {
+		keyPath = filepath.Join(dir, "jump_key")
+		if err := copyKey(src, keyPath); err != nil {
+			return "", err
+		}
+	}
+	config := fmt.Sprintf(`Host %s
+    HostName %s
+    User %q
+    Port %d
+    IdentityFile %q
+    %s
+`, jumpAlias, host, envOr("SSH_JUMP_USER", user), port, keyPath, strings.Join(options, "\n    "))
+	path := filepath.Join(dir, "ssh_config")
+	return path, os.WriteFile(path, []byte(config), 0600)
+}
+
+func sshArgs(destination []string, dir string, options []string) ([]string, error) {
+	user := envOr("SSH_USER", "proxy-user")
+	if len(destination) == 0 {
+		host := os.Getenv("SSH_HOST")
+		if host == "" {
+			return nil, errors.New("set SSH_HOST or pass an SSH destination")
+		}
+		destination = []string{"-p", envOr("SSH_PORT", "22"), "-l", user, "--", host}
+	}
+	keyPath := filepath.Join(dir, "ssh_key")
+	if err := copyKey(envOr("SSH_KEY_PATH", "/run/secrets/ssh_key"), keyPath); err != nil {
+		return nil, err
+	}
+	args := []string{"-NT", "-D", backend, "-i", keyPath}
+	for _, option := range options {
+		args = append(args, "-o", option)
+	}
+	if jump := os.Getenv("SSH_JUMP_HOST"); jump != "" {
+		config, err := writeJumpConfig(dir, jump, user, keyPath, options)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "-F", config, "-J", jumpAlias)
+	}
 	return append(args, destination...), nil
 }
 
 func run() error {
-	args, err := sshArgs(os.Args[1:])
+	dir, err := os.MkdirTemp("/tmp", "socks-proxy-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	options, err := sshOptions()
+	if err != nil {
+		return err
+	}
+	args, err := sshArgs(os.Args[1:], dir, options)
 	if err != nil {
 		return err
 	}

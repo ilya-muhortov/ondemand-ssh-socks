@@ -6,17 +6,19 @@
 
 Скрипт [setup-proxy-user.sh](scripts/setup-proxy-user.sh) создаёт пользователя `proxy-user` для локальной TCP-переадресации OpenSSH (`ssh -D` и `ssh -L`). OpenSSH запрещает для него оболочку, выполнение команд, SFTP и обратную переадресацию. Параметр `MaxSessions 0` закрывает каналы SSH-сессий, сохраняя каналы переадресации. [Документация OpenSSH](https://man.openbsd.org/sshd_config#MaxSessions)
 
-На Ubuntu с работающим `openssh-server` запустите скрипт от root и подайте публичный ключ в формате OpenSSH на stdin:
+На Ubuntu с работающим `openssh-server` запустите скрипт из корня проекта.
 
 ```bash
-sudo bash setup-proxy-user.sh < client.pub
+sudo bash scripts/setup-proxy-user.sh
 ```
 
-Скачать скрипт прямо с GitHub и запустить (скрипт читает ключ из stdin, поэтому `curl … | bash` не подойдёт — сначала сохраните его в файл):
+Когда появится запрос «Введите публичный ключ», вставьте содержимое файла `.pub` одной строкой и нажмите Enter. Чтобы прочитать ключ из файла без запроса, выполните `sudo bash scripts/setup-proxy-user.sh < client.pub`.
+
+Если на сервере нет копии проекта, скачайте скрипт с GitHub и запустите его отдельно.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ilya-muhortov/ondemand-ssh-socks/refs/heads/main/scripts/setup-proxy-user.sh -o setup-proxy-user.sh
-sudo bash setup-proxy-user.sh < client.pub
+sudo bash setup-proxy-user.sh
 ```
 
 Либо одной командой через process substitution — stdin остаётся свободным для ключа:
@@ -100,7 +102,7 @@ ssh admin@server.example.com 'sudo -n bash ./setup-proxy-user.sh' < ~/.ssh/id_ed
 ## Запуск
 
 1. Скопируйте пример настроек командой `cp .env.example .env`.
-2. В `.env` укажите `SSH_HOST` (адрес сервера, доступный из контейнера) и `SSH_KEY_PATH` (абсолютный путь к закрытому ключу на компьютере). По умолчанию используются `SSH_USER=socks-proxy` и `SSH_PORT=22`. Оба значения можно переопределить.
+2. В `.env` укажите `SSH_HOST` (адрес конечного SSH-сервера) и `SSH_KEY_PATH` (абсолютный путь к закрытому ключу на компьютере). По умолчанию используются `SSH_USER=socks-proxy` и `SSH_PORT=22`. Оба значения можно переопределить.
 3. Для автоматического входа нужен ключ, который SSH может использовать без запроса парольной фразы. Установите права `0600`. Compose монтирует ключ только для чтения.
 4. Выполните `docker compose up -d --build`. Если порт 1080 уже занят вашим ручным туннелем, задайте, например, `SOCKS_PORT=1081` и используйте его в приложении.
 
@@ -112,6 +114,37 @@ ssh admin@server.example.com 'sudo -n bash ./setup-proxy-user.sh' < ~/.ssh/id_ed
 
 ```sh
 curl --proxy socks5h://127.0.0.1:1080 https://example.org/
+```
+
+### Подключение через jump host
+
+Если конечный сервер доступен через промежуточный SSH-сервер, добавьте в `.env` переменную `SSH_JUMP_HOST`. Без неё подключение остаётся прямым. Контейнер подключается к jump host, а тот открывает TCP-соединение с `SSH_HOST` на порту `SSH_PORT`. Трафик SOCKS5 выходит с конечного сервера.
+
+```dotenv
+SSH_HOST=server.internal
+SSH_JUMP_HOST=bastion.example.com
+```
+
+Для [OpenSSH ProxyJump](https://man.openbsd.org/ssh#J) на промежуточном сервере нужна локальная TCP-переадресация к конечному серверу. По умолчанию jump host использует порт `22`, логин из `SSH_USER` и ключ из `SSH_KEY_PATH`. Чтобы задать другие значения, добавьте нужные строки и выполните `docker compose up -d --build`.
+
+```dotenv
+SSH_JUMP_PORT=2222
+SSH_JUMP_USER=jump-user
+SSH_JUMP_KEY_PATH=/Users/ilya/.ssh/id_ed25519_jump
+```
+
+OpenSSH проверяет ключи обоих серверов по одному файлу `known_hosts`. При использовании `SSH_KNOWN_HOSTS_PATH` или `/run/secrets/known_hosts` заранее добавьте в файл ключи обоих серверов с учётом их портов.
+
+Для запуска через Task после `task build` достаточно указать `JUMP_HOST`. Параметры `JUMP_PORT`, `JUMP_USER` и `JUMP_KEY` необязательны.
+
+```sh
+task run HOST=server.internal JUMP_HOST=bastion.example.com JUMP_USER=jump-user JUMP_PORT=2222 JUMP_KEY=~/.ssh/id_ed25519_jump
+```
+
+На MikroTik добавьте переменную в список окружения контейнера до запуска. Для отдельного ключа положите его в смонтированный каталог и укажите в `SSH_JUMP_KEY_PATH` путь внутри контейнера, например `/run/secrets/ssh_jump_key`.
+
+```routeros
+/container/envs/add list=SOCKS_ENV key=SSH_JUMP_HOST value="bastion.example.com"
 ```
 
 ## Туннель по требованию

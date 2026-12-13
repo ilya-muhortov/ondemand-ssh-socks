@@ -16,6 +16,7 @@ tasks:
     desc: >-
       Запустить локально собранный образ ({{.IMAGE}}) как SOCKS5 на 127.0.0.1:1080.
       Пример: task run HOST=38.180.18.94 PORT=22 KEY=~/.ssh/id_ed25519 SSHUSER=socks-proxy
+      Через jump host: task run HOST=server.example.com JUMP_HOST=bastion.example.com
     requires:
       vars:
         - HOST
@@ -32,11 +33,20 @@ tasks:
         docker run --rm --init \
           --name {{.CONTAINER}} \
           -p 127.0.0.1:{{.LPORT}}:1080 \
-          -v "$(eval echo {{.KEY}})":/run/secrets/ssh_key:ro \
+          -v {{.KEY | replace "~/" (printf "%s/" .HOME) | shellQuote}}:/run/secrets/ssh_key:ro \
           -v {{.STATE_VOLUME}}:/var/lib/socks-proxy \
-          -e SSH_HOST='{{.HOST}}' \
-          -e SSH_PORT='{{.PORT}}' \
-          -e SSH_USER='{{.SSHUSER}}' \
+          -e SSH_HOST={{.HOST | shellQuote}} \
+          -e SSH_PORT={{.PORT | shellQuote}} \
+          -e SSH_USER={{.SSHUSER | shellQuote}} \
+          {{if .JUMP_HOST -}}
+          -e SSH_JUMP_HOST={{.JUMP_HOST | shellQuote}} \
+          -e SSH_JUMP_PORT={{.JUMP_PORT | default "22" | shellQuote}} \
+          -e SSH_JUMP_USER={{.JUMP_USER | default .SSHUSER | shellQuote}} \
+          {{if .JUMP_KEY -}}
+          -v {{.JUMP_KEY | replace "~/" (printf "%s/" .HOME) | shellQuote}}:/run/secrets/ssh_jump_key:ro \
+          -e SSH_JUMP_KEY_PATH=/run/secrets/ssh_jump_key \
+          {{end -}}
+          {{end -}}
           {{.IMAGE}}
 
   stop:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run as root on the SSH server, with one OpenSSH public key on stdin.
+# Run as root on the SSH server. Paste one OpenSSH public key or redirect a .pub file.
 set -euo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -10,14 +10,24 @@ account_comment="SSH proxy account (ondemand-ssh-socks)"
 dropin=/etc/ssh/sshd_config.d/00-ondemand-proxy-user.conf
 keys=$account_home/.ssh/authorized_keys
 
-(( EUID == 0 )) || fail "Run as root, e.g. sudo $0 < client.pub"
+(( EUID == 0 )) || fail "Run as root, e.g. sudo bash $0"
 [[ -x /usr/sbin/sshd && -x /usr/sbin/nologin ]] || fail "Install openssh-server first."
 
+read_key_input() {
+    if [[ -t 0 ]]; then
+        local line
+        IFS= read -r -p 'Введите публичный ключ: ' line || return 1
+        printf '%s\n' "$line"
+    else
+        cat
+    fi
+}
+
 # Accept a plain .pub line. Discard its comment and reject supplied key options.
-pubkey=$(awk 'NF {
+pubkey=$(read_key_input | awk 'NF {
     if (++count > 1 || NF < 2 || $1 !~ /^(ssh-|ecdsa-|sk-)/) exit 1
     print $1, $2
-} END { if (count != 1) exit 1 }') || fail "Expected one OpenSSH public key on stdin."
+} END { if (count != 1) exit 1 }') || fail "Expected one OpenSSH public key."
 ssh-keygen -lf /dev/stdin <<< "$pubkey" >/dev/null || fail "Invalid OpenSSH public key."
 entry="restrict,port-forwarding,command=\"/usr/sbin/nologin\" $pubkey"
 
